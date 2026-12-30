@@ -1,0 +1,287 @@
+namespace blood_template
+
+// A small mustache-shaped template engine.
+//
+// Syntax:
+//   {{name}}                interpolate, HTML-escaped
+//   {{& name}} / {{{name}}} interpolate, raw (no escaping)
+//   {{#name}}...{{/name}}   section: list -> repeat with {{.}} as the item;
+//                           map -> pushes the map as the scope;
+//                           truthy scalar -> renders once with {{.}} bound;
+//                           falsy (false, 0, "", empty list/map) -> skipped
+//   {{.}}                   the current item (innermost pushed scope)
+//   {{! comment }}          dropped
+//
+// Names resolve from the innermost pushed scope outward, then the root map.
+// Sections and interpolations both fail `UnknownVar` for a name that is not in
+// scope (there are no silent-missing variables).
+//
+// Value rendering: Str as-is, Bool as "true"/"false", Num via Show (so whole
+// numbers print as "42.0"). Interpolating a List or Map directly fails
+// `Malformed`; use a section instead.
+
+pub enum Value {
+    Str(str),
+    Num(f64),
+    Bool(bool),
+    List(Vec<Value>),
+    Map(Map<str, Value>),
+}
+
+pub enum Error {
+    UnknownVar { name: str },
+    Malformed { at: u64 },
+    UnclosedSection { name: str },
+}
+
+priv enum Tok {
+    Text(str),
+    Var { name: str, raw: bool },
+    Open(str),
+    Close(str),
+}
+
+priv enum Node {
+    Text(str),
+    Var { name: str, raw: bool },
+    Section { name: str, body: Vec<Node> },
+}
+
+priv fn find_from(tpl: str, needle: str, from: u64) -> Option<u64> {
+    let n = tpl.len()
+    let m = needle.len()
+    if m == 0 || n < m { return .None }
+    let i = from
+    loop {
+        if i + m > n { break }
+        if tpl[i..i + m] == needle { return .Some(i) }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+}
+
+priv fn valid_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if !is_name_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+// Scans one tag starting at `at` (which points at "{{"); pushes the token and
+// returns the position just past the closing delimiter.
+priv fn scan_tag(tpl: str, at: u64, mut toks: Vec<Tok>) -> u64 fails { Error } {
+    let n = tpl.len()
+    if at + 2 < n && tpl.byte(at + 2) == 123 {
+        // {{{name}}} raw triple
+        let .Some(close) = find_from(tpl, "}}}", at + 3) else { fail Error.Malformed { at: at } }
+        let name = tpl[at + 3..close].trim()
+        if !valid_name(name) { fail Error.Malformed { at: at } }
+        toks.push(Tok.Var { name: name.clone(), raw: true })
+        return close + 3
+    }
+    let .Some(close) = find_from(tpl, "}}", at + 2) else { fail Error.Malformed { at: at } }
+    let inner = tpl[at + 2..close].trim()
+    if inner.len() == 0 { fail Error.Malformed { at: at } }
+    let first = inner.byte(0)
+    if first == 33 {
+        // {{! comment }} -- dropped
+        return close + 2
+    }
+    if first == 35 {
+        // {{#section}}
+        let name = inner[1..inner.len()].trim()
+        if !valid_name(name) { fail Error.Malformed { at: at } }
+        toks.push(Tok.Open(name.clone()))
+        return close + 2
+    }
+    if first == 47 {
+        // {{/section}}
+        let name = inner[1..inner.len()].trim()
+        if !valid_name(name) { fail Error.Malformed { at: at } }
+        toks.push(Tok.Close(name.clone()))
+        return close + 2
+    }
+    if first == 38 {
+        // {{& raw}}
+        let name = inner[1..inner.len()].trim()
+        if !valid_name(name) { fail Error.Malformed { at: at } }
+        toks.push(Tok.Var { name: name.clone(), raw: true })
+        return close + 2
+    }
+    if !valid_name(inner) { fail Error.Malformed { at: at } }
+    toks.push(Tok.Var { name: inner.clone(), raw: false })
+    close + 2
+}
+
+priv fn tokenize(tpl: str) -> Vec<Tok> fails { Error } {
+    let toks = Vec.new<Tok>()
+    let n = tpl.len()
+    loop (i: u64 = 0, text_start: u64 = 0) {
+        if i >= n {
+            if n > text_start { toks.push(Tok.Text(tpl[text_start..n].clone())) }
+            break
+        }
+        if tpl.byte(i) == 123 && i + 1 < n && tpl.byte(i + 1) == 123 {
+            if i > text_start { toks.push(Tok.Text(tpl[text_start..i].clone())) }
+            let next = scan_tag(tpl, i, mut toks)?
+            continue(next, next)
+        }
+        continue(i + 1, text_start)
+    }
+    toks
+}
+
+priv fn build(toks: [Tok], start: u64, stop: Option<str>) -> (Vec<Node>, u64) fails { Error } {
+    let nodes = Vec.new<Node>()
+    let i = start
+    loop {
+        if i >= toks.len() { break }
+        if toks[i] is .Text(s) {
+            nodes.push(Node.Text(s.clone()))
+        } else if toks[i] is .Var { name, raw } {
+            nodes.push(Node.Var { name: name.clone(), raw: raw })
+        } else if toks[i] is .Open(name) {
+            let (body, next) = build(toks, i + 1, .Some(name.clone()))?
+            nodes.push(Node.Section { name: name.clone(), body: move body })
+            i = next
+            continue()
+        } else if toks[i] is .Close(name) {
+            if stop is .Some(open) {
+                if open == name { return (nodes, i + 1) }
+            }
+            fail Error.Malformed { at: i }
+        }
+        i = i + 1
+    }
+    if stop is .Some(open) { fail Error.UnclosedSection { name: open.clone() } }
+    (nodes, i)
+}
+
+priv fn truthy(v: Value) -> bool {
+    match v {
+        Value.Str(s) => !s.is_empty(),
+        Value.Num(n) => n != 0.0,
+        Value.Bool(b) => b,
+        Value.List(l) => l.len() > 0,
+        Value.Map(m) => m.len() > 0,
+    }
+}
+
+priv fn lookup(name: str, ctx: [Value], vars: Map<str, Value>) -> Option<Value> {
+    let i = ctx.len()
+    loop {
+        if i == 0 { break }
+        i = i - 1
+        let frame = ctx[i]
+        if frame is .Map(m) {
+            if m.lookup_str(name) is .Some(v) { return .Some(v) }
+        }
+    }
+    if vars.lookup_str(name) is .Some(v) { return .Some(v) }
+    .None
+}
+
+priv fn resolve(name: str, ctx: [Value], vars: Map<str, Value>) -> Value fails { Error } {
+    if name == "." {
+        if ctx.len() == 0 { fail Error.UnknownVar { name: "." } }
+        return ctx[ctx.len() - 1].clone()
+    }
+    if lookup(name, ctx, vars) is .Some(v) { return v }
+    fail Error.UnknownVar { name: name.clone() }
+}
+
+priv fn to_text(v: Value, at: u64) -> str fails { Error } {
+    match v {
+        Value.Str(s) => s.clone(),
+        Value.Num(n) => "$n",
+        Value.Bool(b) => if b { "true" } else { "false" },
+        Value.List(_) => fail Error.Malformed { at: at },
+        Value.Map(_) => fail Error.Malformed { at: at },
+    }
+}
+
+priv fn escape_into(mut out: str, s: str) {
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let b = s.byte(i)
+        let ent = ""
+        if b == 38 {
+            ent = "&amp;"
+        } else if b == 60 {
+            ent = "&lt;"
+        } else if b == 62 {
+            ent = "&gt;"
+        } else if b == 34 {
+            ent = "&quot;"
+        } else if b == 39 {
+            ent = "&#39;"
+        }
+        if ent.len() > 0 {
+            if i > start { out.push(s[start..i]) }
+            out.push(ent)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if n > start { out.push(s[start..n]) }
+}
+
+priv fn render_nodes(nodes: [Node], mut out: str, ctx: [Value], vars: Map<str, Value>) -> () fails { Error } {
+    for node in nodes {
+        match node {
+            Node.Text(s) => out.push(s),
+            Node.Var { name, raw } => {
+                let v = resolve(name, ctx, vars)?
+                let text = to_text(v, 0)?
+                if raw { out.push(text) } else { escape_into(mut out, text) }
+            },
+            Node.Section { name, body } => {
+                let v = resolve(name, ctx, vars)?
+                if v is .List(items) {
+                    for item in items {
+                        let inner = ctx.to_vec()
+                        inner.push(item.clone())
+                        render_nodes(body.view_of(), mut out, inner.view_of(), vars)?
+                    }
+                } else if v is .Map(m) {
+                    let inner = ctx.to_vec()
+                    inner.push(Value.Map(m.clone()))
+                    render_nodes(body.view_of(), mut out, inner.view_of(), vars)?
+                } else if truthy(v) {
+                    let inner = ctx.to_vec()
+                    inner.push(v.clone())
+                    render_nodes(body.view_of(), mut out, inner.view_of(), vars)?
+                }
+            },
+        }
+    }
+}
+
+/// Renders `tpl` against `vars`. Fails UnknownVar for a name not in scope,
+/// Malformed for a broken tag or for interpolating a List/Map, UnclosedSection
+/// for a `{{#name}}` with no matching `{{/name}}`.
+pub fn render(tpl: str, vars: Map<str, Value>) -> str fails { Error } {
+    let toks = tokenize(tpl)?
+    let (nodes, next) = build(toks.view_of(), 0, .None)?
+    if next != toks.len() { fail Error.Malformed { at: next } }
+    let out = ""
+    let ctx = Vec.new<Value>()
+    render_nodes(nodes.view_of(), mut out, ctx.view_of(), vars)?
+    out
+}
+
+/// HTML-escapes `s` (`& < > " '`). Exposed because `render` uses it for every
+/// escaped interpolation.
+pub fn escape_html(s: str) -> str {
+    let out = ""
+    escape_into(mut out, s)
+    out
+}

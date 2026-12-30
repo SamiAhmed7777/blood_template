@@ -1,0 +1,173 @@
+namespace blood_template
+
+priv fn base_vars() -> Map<str, Value> {
+    let m = Map.new<str, Value>()
+    m.insert("name", Value.Str("World"))
+    m.insert("html", Value.Str("<b>Tom & \"Jerry\" 'x'</b>"))
+    m.insert("count", Value.Num(42.0))
+    m.insert("price", Value.Num(3.5))
+    m.insert("zero", Value.Num(0.0))
+    m.insert("enabled", Value.Bool(true))
+    m.insert("disabled", Value.Bool(false))
+    m.insert("empty", Value.Str(""))
+    m.insert("plain", Value.Str("ok"))
+    let items = Vec.new<Value>()
+    items.push(Value.Str("alpha"))
+    items.push(Value.Str("beta"))
+    items.push(Value.Str("gamma"))
+    m.insert("items", Value.List(items))
+    let nums = Vec.new<Value>()
+    nums.push(Value.Num(1.0))
+    nums.push(Value.Num(2.0))
+    nums.push(Value.Num(3.0))
+    m.insert("nums", Value.List(nums))
+    let empty_list = Vec.new<Value>()
+    m.insert("none", Value.List(empty_list))
+    let user = Map.new<str, Value>()
+    user.insert("name", Value.Str("Sami"))
+    user.insert("role", Value.Str("admin"))
+    m.insert("user", Value.Map(user))
+    let rows = Vec.new<Value>()
+    let r1 = Map.new<str, Value>()
+    r1.insert("id", Value.Num(1.0))
+    r1.insert("label", Value.Str("one"))
+    let r2 = Map.new<str, Value>()
+    r2.insert("id", Value.Num(2.0))
+    r2.insert("label", Value.Str("two"))
+    rows.push(Value.Map(r1))
+    rows.push(Value.Map(r2))
+    m.insert("rows", Value.List(rows))
+    m
+}
+
+test "plain text passes through" {
+    assert render("hello, no tags here", base_vars())? == "hello, no tags here"
+    assert render("", base_vars())? == ""
+}
+
+test "interpolation" {
+    assert render("Hello, {{name}}!", base_vars())? == "Hello, World!"
+    assert render("{{ name }} {{name}}{{name}}", base_vars())? == "World WorldWorld"
+}
+
+test "numbers and bools render via Show" {
+    assert render("{{count}}/{{price}}", base_vars())? == "42.0/3.5"
+    assert render("{{enabled}} {{disabled}}", base_vars())? == "true false"
+}
+
+test "html escaping is on by default" {
+    assert render("{{html}}", base_vars())? == "&lt;b&gt;Tom &amp; &quot;Jerry&quot; &#39;x&#39;&lt;/b&gt;"
+    assert escape_html("<a href=\"x\">&</a>") == "&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;"
+}
+
+test "raw toggle with ampersand and triple brace" {
+    assert render("{{& html}}", base_vars())? == "<b>Tom & \"Jerry\" 'x'</b>"
+    assert render("{{{html}}}", base_vars())? == "<b>Tom & \"Jerry\" 'x'</b>"
+    assert render("{{&name}}/{{{ name }}}", base_vars())? == "World/World"
+    assert render("a {{name}} b {{& html}} c", base_vars())? == "a World b <b>Tom & \"Jerry\" 'x'</b> c"
+}
+
+test "truthy and falsy sections" {
+    assert render("{{#enabled}}on{{/enabled}}", base_vars())? == "on"
+    assert render("{{#disabled}}on{{/disabled}}", base_vars())? == ""
+    assert render("{{#plain}}yes{{/plain}}", base_vars())? == "yes"
+    assert render("{{#empty}}yes{{/empty}}", base_vars())? == ""
+    assert render("{{#count}}n{{/count}}", base_vars())? == "n"
+    assert render("{{#zero}}n{{/zero}}", base_vars())? == ""
+    assert render("{{#none}}x{{/none}}", base_vars())? == ""
+    assert render("{{#enabled}}[{{.}}]{{/enabled}}", base_vars())? == "[true]"
+    assert render("{{#plain}}[{{.}}]{{/plain}}", base_vars())? == "[ok]"
+}
+
+test "list loop with dot" {
+    assert render("{{#items}}<{{.}}>{{/items}}", base_vars())? == "<alpha><beta><gamma>"
+    assert render("{{#nums}}{{.}},{{/nums}}", base_vars())? == "1.0,2.0,3.0,"
+    assert render("{{#nums}}{{#items}}{{.}}{{/items}}{{/nums}}", base_vars())? == "alphabetagammaalphabetagammaalphabetagamma"
+}
+
+test "loop over list of maps" {
+    assert render("{{#rows}}#{{id}}:{{label}};{{/rows}}", base_vars())? == "#1.0:one;#2.0:two;"
+}
+
+test "nested map section" {
+    assert render("{{#user}}{{name}} is {{role}}{{/user}}", base_vars())? == "Sami is admin"
+    assert render("{{name}} / {{#user}}{{name}}/{{role}}{{/user}} / {{name}}", base_vars())? == "World / Sami/admin / World"
+}
+
+test "inner scope shadows outer, outer still reachable" {
+    let m = base_vars()
+    let inner = Map.new<str, Value>()
+    inner.insert("name", Value.Str("Inner"))
+    m.insert("inner", Value.Map(inner))
+    assert render("{{#inner}}{{name}}-{{plain}}{{/inner}}", m)? == "Inner-ok"
+}
+
+test "sections nest and skip correctly" {
+    assert render("{{#enabled}}{{#disabled}}no{{/disabled}}yes{{/enabled}}", base_vars())? == "yes"
+    assert render("{{#rows}}{{#id}}{{.}}{{/id}}{{/rows}}", base_vars())? == "1.02.0"
+}
+
+test "comments are dropped" {
+    assert render("a{{! this is a comment }}b", base_vars())? == "ab"
+}
+
+test "adjacent tags and text without spaces" {
+    assert render("{{name}}{{name}}{{count}}", base_vars())? == "WorldWorld42.0"
+    assert render("{{#items}}{{.}}{{/items}}{{#items}}|{{.}}{{/items}}", base_vars())? == "alphabetagamma|alpha|beta|gamma"
+}
+
+test "unknown variable fails UnknownVar with the name" {
+    let hit = try { let _s = render("{{missing}}", base_vars())?; false }
+        catch { Error.UnknownVar { name } => name == "missing", Error.Malformed { .. } => false, Error.UnclosedSection { .. } => false }
+    assert hit
+    let hit2 = try { let _s = render("{{#missing}}x{{/missing}}", base_vars())?; false }
+        catch { Error.UnknownVar { name } => name == "missing", Error.Malformed { .. } => false, Error.UnclosedSection { .. } => false }
+    assert hit2
+}
+
+test "unclosed and stray tags fail" {
+    let a = try { let _s = render("{{#enabled}}open", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => false, Error.UnclosedSection { name } => name == "enabled" }
+    assert a
+    let b = try { let _s = render("{{name", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert b
+    let c = try { let _s = render("{{}}", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert c
+    let d = try { let _s = render("{{/name}}", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert d
+    let e = try { let _s = render("{{#items}}x{{/rows}}", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert e
+}
+
+test "interpolating a list or map fails Malformed" {
+    let a = try { let _s = render("{{items}}", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert a
+    let b = try { let _s = render("{{user}}", base_vars())?; false }
+        catch { Error.UnknownVar { .. } => false, Error.Malformed { .. } => true, Error.UnclosedSection { .. } => false }
+    assert b
+}
+
+test "fixture renders" {
+    let tpls = Vec.new<str>()
+    let want = Vec.new<str>()
+    tpls.push("Hi {{name}}, you have {{count}} items.")
+    want.push("Hi World, you have 42.0 items.")
+    tpls.push("{{#items}}- {{.}}\n{{/items}}")
+    want.push("- alpha\n- beta\n- gamma\n")
+    tpls.push("<h1>{{name}}</h1>{{#user}}<p>{{name}} ({{role}})</p>{{/user}}")
+    want.push("<h1>World</h1><p>Sami (admin)</p>")
+    tpls.push("{{#rows}}{{id}}={{label}} {{/rows}}")
+    want.push("1.0=one 2.0=two ")
+    tpls.push("{{& html}}|{{html}}")
+    want.push("<b>Tom & \"Jerry\" 'x'</b>|&lt;b&gt;Tom &amp; &quot;Jerry&quot; &#39;x&#39;&lt;/b&gt;")
+    let vars = base_vars()
+    for i in 0..tpls.len() {
+        let got = render(tpls[i], vars)?
+        assert got == want[i]
+    }
+}
